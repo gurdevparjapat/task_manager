@@ -1,0 +1,429 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Accounts Work List</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@300;400;500;600&display=swap" rel="stylesheet">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #0f0e0c; }
+  ::-webkit-scrollbar { width: 4px; }
+  ::-webkit-scrollbar-track { background: #1a1714; }
+  ::-webkit-scrollbar-thumb { background: #3a3530; }
+  input[type=date]::-webkit-calendar-picker-indicator { filter: invert(0.5); }
+  .filter-pill:hover { background: #2a2520 !important; }
+  .task-row:hover .del-btn { opacity: 1 !important; }
+  .del-btn { opacity: 0; transition: opacity 0.15s; }
+  .day-btn:hover { border-color: #b84c1e !important; }
+  @media (max-width: 640px) {
+    .desktop-sidebar { display: none !important; }
+    .mobile-menu { display: block !important; }
+    .add-row-desktop { display: none !important; }
+    .add-row-mobile { display: flex !important; }
+  }
+  @media (min-width: 641px) {
+    .mobile-top-bar { display: none !important; }
+    .mobile-menu { display: none !important; }
+    .add-row-mobile { display: none !important; }
+  }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useEffect, useCallback } = React;
+
+const STORAGE_KEY = "acct-worklist-v1";
+const SCHEDULE_KEY = "acct-schedule-v1";
+
+const CATEGORIES = [
+  { id: "payroll", label: "Payroll", color: "#2c4a8a", bg: "#e8edf8" },
+  { id: "tax", label: "Tax", color: "#8a2c2c", bg: "#f8e8e8" },
+  { id: "invoicing", label: "Invoicing", color: "#2a6e4a", bg: "#e8f2ec" },
+  { id: "reconciliation", label: "Reconciliation", color: "#7a5500", bg: "#fdf5e0" },
+  { id: "reporting", label: "Reporting", color: "#5c2a8a", bg: "#f0e8f8" },
+  { id: "compliance", label: "Compliance", color: "#8a2c60", bg: "#fde8f0" },
+  { id: "expenses", label: "Expenses", color: "#1a6a6a", bg: "#e8f8f8" },
+  { id: "other", label: "Other", color: "#555", bg: "#f0f0f0" },
+];
+
+const DAYS = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
+const DAY_FULL = ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"];
+const PRI_ORDER = { high: 0, medium: 1, low: 2 };
+const PRI_COLOR = { high: "#b84c1e", medium: "#8a6200", low: "#2a6e4a" };
+const todayStr = () => new Date().toISOString().split("T")[0];
+
+function isOffDay(dateStr, offDays) {
+  if (!dateStr || !offDays || offDays.length === 0) return false;
+  return offDays.includes(new Date(dateStr + "T00:00:00").getDay());
+}
+function isOverdue(task) { return !task.done && task.due && task.due < todayStr(); }
+function isDueSoon(task) {
+  if (!task.due || task.done) return false;
+  const today = new Date(); today.setHours(0,0,0,0);
+  const diff = (new Date(task.due + "T00:00:00") - today) / 86400000;
+  return diff >= 0 && diff <= 3;
+}
+function formatDue(due) {
+  if (!due) return "";
+  return new Date(due + "T00:00:00").toLocaleDateString("en-GB", { day: "numeric", month: "short", weekday: "short" });
+}
+
+const makeSeed = () => {
+  const d = (n) => { const x = new Date(); x.setDate(x.getDate()+n); return x.toISOString().split("T")[0]; };
+  return [
+    { id:1, name:"Process this month's payroll run", cat:"payroll", pri:"high", due:d(2), done:false, added:Date.now()-5000 },
+    { id:2, name:"Reconcile bank statements — last month", cat:"reconciliation", pri:"high", due:d(-1), done:false, added:Date.now()-4000 },
+    { id:3, name:"Submit VAT return Q1", cat:"tax", pri:"high", due:d(5), done:false, added:Date.now()-3000 },
+    { id:4, name:"Chase overdue invoices — 3 accounts", cat:"invoicing", pri:"medium", due:d(3), done:false, added:Date.now()-2000 },
+    { id:5, name:"Prepare monthly P&L report", cat:"reporting", pri:"medium", due:d(7), done:false, added:Date.now()-1000 },
+    { id:6, name:"Reconcile petty cash", cat:"reconciliation", pri:"low", due:d(8), done:true, added:Date.now()-6000 },
+  ];
+};
+
+function App() {
+  const [tasks, setTasks] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [filter, setFilter] = useState("all");
+  const [sort, setSort] = useState("priority");
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [scheduleOpen, setScheduleOpen] = useState(false);
+  const [scheduleMode, setScheduleMode] = useState("with-weekoff");
+  const [customOffDays, setCustomOffDays] = useState([0]);
+  const [newName, setNewName] = useState("");
+  const [newCat, setNewCat] = useState("payroll");
+  const [newPri, setNewPri] = useState("medium");
+  const [newDue, setNewDue] = useState("");
+  const [addOpen, setAddOpen] = useState(false);
+  const [newRepeat, setNewRepeat] = useState("none");
+  const [newRepeatDays, setNewRepeatDays] = useState([1,2,3,4,5]);
+  const [newRepeatDOM, setNewRepeatDOM] = useState(1);
+
+  const offDays = scheduleMode === "with-weekoff" ? [0] : scheduleMode === "no-weekoff" ? [] : customOffDays;
+
+  useEffect(() => {
+    try { const d = JSON.parse(localStorage.getItem(STORAGE_KEY)); setTasks(d && d.length ? d : makeSeed()); } catch { setTasks(makeSeed()); }
+    try { const s = JSON.parse(localStorage.getItem(SCHEDULE_KEY)); if(s){ setScheduleMode(s.mode||"with-weekoff"); setCustomOffDays(s.customOffDays||[0]); } } catch {}
+    setLoading(false);
+  }, []);
+
+  const save = (t) => { setTasks(t); try { localStorage.setItem(STORAGE_KEY, JSON.stringify(t)); } catch {} };
+  const saveSched = (mode, custom) => { try { localStorage.setItem(SCHEDULE_KEY, JSON.stringify({mode,customOffDays:custom})); } catch {} };
+
+  const setSchedMode = (mode) => { setScheduleMode(mode); saveSched(mode, customOffDays); };
+  const toggleCustomDay = (day) => {
+    const updated = customOffDays.includes(day) ? customOffDays.filter(d=>d!==day) : [...customOffDays,day];
+    setCustomOffDays(updated); saveSched("custom", updated); setScheduleMode("custom");
+  };
+
+  // Compute next due date for a repeating task
+  const nextRepeatDue = (task) => {
+    if (!task.repeat || task.repeat === "none") return null;
+    if (task.repeat === "working-days") {
+      // Next working day after today
+      const wOff = offDays;
+      const d = new Date(); d.setHours(0,0,0,0); d.setDate(d.getDate()+1);
+      let tries = 0;
+      while (wOff.includes(d.getDay()) && tries++ < 14) d.setDate(d.getDate()+1);
+      return d.toISOString().split("T")[0];
+    }
+    if (task.repeat === "weekly-days") {
+      const days = task.repeatDays || [1,2,3,4,5];
+      if (!days.length) return null;
+      const d = new Date(); d.setHours(0,0,0,0); d.setDate(d.getDate()+1);
+      let tries = 0;
+      while (!days.includes(d.getDay()) && tries++ < 14) d.setDate(d.getDate()+1);
+      return d.toISOString().split("T")[0];
+    }
+    if (task.repeat === "monthly-date") {
+      const dom = task.repeatDOM || 1;
+      const d = new Date(); d.setHours(0,0,0,0);
+      d.setDate(1); d.setMonth(d.getMonth()+1); d.setDate(dom);
+      return d.toISOString().split("T")[0];
+    }
+    return null;
+  };
+
+  const addTask = () => {
+    if (!newName.trim()) return;
+    const task = { id:Date.now(), name:newName.trim(), cat:newCat, pri:newPri, due:newDue, done:false, added:Date.now(),
+      repeat:newRepeat, repeatDays:newRepeatDays, repeatDOM:newRepeatDOM };
+    save([...tasks, task]);
+    setNewName(""); setNewDue(""); setAddOpen(false); setNewRepeat("none");
+  };
+  const toggleDone = (id) => {
+    const task = tasks.find(t => t.id === id);
+    const updated = tasks.map(t => t.id===id ? {...t,done:!t.done} : t);
+    // If marking done and task repeats, add next occurrence
+    if (task && !task.done && task.repeat && task.repeat !== "none") {
+      const nextDue = nextRepeatDue(task);
+      if (nextDue) {
+        updated.push({ ...task, id:Date.now(), done:false, added:Date.now(), due:nextDue });
+      }
+    }
+    save(updated);
+  };
+  const deleteTask = (id) => save(tasks.filter(t => t.id!==id));
+  const clearCompleted = () => { save(tasks.filter(t=>!t.done)); setMenuOpen(false); };
+
+  const total=tasks.length, done=tasks.filter(t=>t.done).length, pending=total-done;
+  const overdue=tasks.filter(isOverdue).length, pct=total?Math.round(done/total*100):0;
+  const counts = { all:total, pending, done, overdue, high:tasks.filter(t=>t.pri==="high"&&!t.done).length,
+    ...Object.fromEntries(CATEGORIES.map(c=>[`cat-${c.id}`,tasks.filter(t=>t.cat===c.id).length])) };
+
+  let visible=[...tasks];
+  if(filter==="pending") visible=visible.filter(t=>!t.done);
+  else if(filter==="done") visible=visible.filter(t=>t.done);
+  else if(filter==="overdue") visible=visible.filter(isOverdue);
+  else if(filter==="high") visible=visible.filter(t=>t.pri==="high"&&!t.done);
+  else if(filter.startsWith("cat-")) visible=visible.filter(t=>t.cat===filter.slice(4));
+
+  if(sort==="priority") visible.sort((a,b)=>(a.done-b.done)||(PRI_ORDER[a.pri]-PRI_ORDER[b.pri])||((a.due||"z").localeCompare(b.due||"z")));
+  else if(sort==="due") visible.sort((a,b)=>(a.done-b.done)||((a.due||"z").localeCompare(b.due||"z")));
+  else if(sort==="category") visible.sort((a,b)=>(a.done-b.done)||a.cat.localeCompare(b.cat));
+  else visible.sort((a,b)=>(a.done-b.done)||(b.added-a.added));
+
+  const cat = (id) => CATEGORIES.find(c=>c.id===id)||CATEGORIES[7];
+  const filterTitles = {all:"All Tasks",pending:"Pending",done:"Completed",overdue:"Overdue",high:"High Priority",
+    ...Object.fromEntries(CATEGORIES.map(c=>[`cat-${c.id}`,c.label]))};
+  const scheduleLabel = scheduleMode==="with-weekoff"?"Sun Off":scheduleMode==="no-weekoff"?"No Weekoff":`${customOffDays.length} day${customOffDays.length!==1?"s":""} off`;
+
+  const repeatLabel = (task) => {
+    if (!task.repeat || task.repeat === "none") return null;
+    if (task.repeat === "working-days") return "↻ Working Days";
+    if (task.repeat === "weekly-days") return "↻ " + (task.repeatDays||[]).map(d=>DAYS[d]).join(",");
+    if (task.repeat === "monthly-date") return `↻ Monthly ${task.repeatDOM}${[,"st","nd","rd"][task.repeatDOM]||"th"}`;
+    return null;
+  };
+  const toggleRepeatDay = (d) => setNewRepeatDays(prev => prev.includes(d) ? prev.filter(x=>x!==d) : [...prev,d]);
+
+  if(loading) return <div style={{display:"flex",alignItems:"center",justifyContent:"center",height:"100vh",background:"#0f0e0c",color:"#6b6660",fontFamily:"monospace",fontSize:13,letterSpacing:"0.1em"}}>LOADING…</div>;
+
+  return (
+    <div style={{fontFamily:"'IBM Plex Sans',sans-serif",background:"#0f0e0c",minHeight:"100vh",color:"#e8e4de"}}>
+      {/* HEADER */}
+      <div style={{background:"#1a1714",borderBottom:"3px solid #b84c1e",padding:"14px 20px",display:"flex",alignItems:"center",justifyContent:"space-between",position:"sticky",top:0,zIndex:50}}>
+        <div style={{fontFamily:"'IBM Plex Mono'",fontSize:13,fontWeight:600,letterSpacing:"0.12em",textTransform:"uppercase",color:"#e8e4de"}}>◼ Accounts Work List</div>
+        <div style={{display:"flex",alignItems:"center",gap:10}}>
+          <button onClick={()=>setScheduleOpen(!scheduleOpen)} style={{fontFamily:"monospace",fontSize:10,letterSpacing:"0.08em",textTransform:"uppercase",background:scheduleOpen?"#b84c1e":"#2a2520",color:scheduleOpen?"white":"#a09a92",border:"1px solid "+(scheduleOpen?"#b84c1e":"#3a3530"),padding:"5px 10px",cursor:"pointer"}}>
+            ⏱ {scheduleLabel}
+          </button>
+          <span style={{fontFamily:"'IBM Plex Mono'",fontSize:10,color:"#6b6660",letterSpacing:"0.05em"}}>{new Date().toLocaleDateString("en-GB",{day:"numeric",month:"short",year:"numeric"}).toUpperCase()}</span>
+          <button className="mobile-top-bar" onClick={()=>setMenuOpen(!menuOpen)} style={{background:"#2a2520",border:"1px solid #3a3530",color:"#e8e4de",padding:"6px 10px",cursor:"pointer",fontFamily:"monospace",fontSize:12,display:"none"}}>☰</button>
+        </div>
+      </div>
+
+      {/* SCHEDULE PANEL */}
+      {scheduleOpen && (
+        <div style={{background:"#1a1714",borderBottom:"1px solid #2a2520",padding:"16px 20px"}}>
+          <div style={{fontFamily:"monospace",fontSize:10,letterSpacing:"0.12em",textTransform:"uppercase",color:"#6b6660",marginBottom:12}}>Work Schedule — Select your working days</div>
+          <div style={{display:"flex",flexWrap:"wrap",gap:10,alignItems:"flex-start"}}>
+            {[["with-weekoff","With Weekoff","Mon–Sat work\nSunday off"],["no-weekoff","No Weekoff","All 7 days\nwork"],["custom","Custom Days","Pick your own\noff days"]].map(([mode,label,desc])=>(
+              <button key={mode} onClick={()=>setSchedMode(mode)} style={{background:scheduleMode===mode?"#b84c1e":"#0f0e0c",border:"2px solid "+(scheduleMode===mode?"#b84c1e":"#3a3530"),color:scheduleMode===mode?"white":"#a09a92",padding:"10px 16px",cursor:"pointer",textAlign:"left",minWidth:130}}>
+                <div style={{fontFamily:"monospace",fontSize:11,fontWeight:600,letterSpacing:"0.06em",textTransform:"uppercase",marginBottom:4}}>{label}</div>
+                <div style={{fontSize:11,color:scheduleMode===mode?"rgba(255,255,255,0.7)":"#6b6660",lineHeight:1.4,whiteSpace:"pre-line"}}>{desc}</div>
+              </button>
+            ))}
+            <div style={{display:"flex",flexDirection:"column",gap:6}}>
+              <div style={{fontFamily:"monospace",fontSize:9,letterSpacing:"0.1em",textTransform:"uppercase",color:"#4a4540"}}>Toggle OFF days:</div>
+              <div style={{display:"flex",gap:5,flexWrap:"wrap"}}>
+                {DAYS.map((day,i)=>{
+                  const isOff=offDays.includes(i);
+                  return <button key={i} className="day-btn" onClick={()=>toggleCustomDay(i)} style={{width:40,height:40,background:isOff?"#2a2520":"#2a6e4a22",border:"2px solid "+(isOff?"#b84c1e":"#2a6e4a"),color:isOff?"#b84c1e":"#2a6e4a",fontFamily:"monospace",fontSize:10,fontWeight:600,textTransform:"uppercase",cursor:"pointer"}}>
+                    <div>{day}</div><div style={{fontSize:8,marginTop:2}}>{isOff?"OFF":"ON"}</div>
+                  </button>;
+                })}
+              </div>
+              <div style={{fontSize:10,color:"#4a4540",fontFamily:"monospace"}}>Working: {DAYS.filter((_,i)=>!offDays.includes(i)).join(", ")||"None"}</div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MOBILE MENU */}
+      {menuOpen && (
+        <div className="mobile-menu" style={{background:"#1a1714",borderBottom:"1px solid #2a2520",padding:"12px 16px",display:"none"}}>
+          <div style={{display:"flex",flexWrap:"wrap",gap:6}}>
+            {[["all","All"],["pending","Pending"],["done","Done"],["overdue","Overdue"],["high","High Pri"],...CATEGORIES.slice(0,-1).map(c=>[`cat-${c.id}`,c.label])].map(([f,label])=>(
+              <button key={f} className="filter-pill" onClick={()=>{setFilter(f);setMenuOpen(false);}} style={{padding:"5px 10px",fontFamily:"monospace",fontSize:10,letterSpacing:"0.06em",textTransform:"uppercase",background:filter===f?"#b84c1e":"#2a2520",color:filter===f?"white":"#a09a92",border:"1px solid "+(filter===f?"#b84c1e":"#3a3530"),cursor:"pointer"}}>
+                {label} {counts[f]||0}
+              </button>
+            ))}
+          </div>
+          <button onClick={clearCompleted} style={{marginTop:10,fontFamily:"monospace",fontSize:10,letterSpacing:"0.08em",textTransform:"uppercase",color:"#6b6660",background:"none",border:"1px solid #3a3530",padding:"6px 12px",cursor:"pointer",width:"100%"}}>Clear Completed</button>
+        </div>
+      )}
+
+      {/* STATS */}
+      <div style={{background:"#161310",borderBottom:"1px solid #2a2520",padding:"12px 20px",display:"flex",gap:20,alignItems:"center",overflowX:"auto"}}>
+        {[["Total",total,"#e8e4de"],["Pending",pending,"#e8e4de"],["Done",done,"#2a6e4a"],["Overdue",overdue,"#b84c1e"]].map(([label,val,color])=>(
+          <div key={label} style={{display:"flex",alignItems:"baseline",gap:6,flexShrink:0}}>
+            <span style={{fontFamily:"'IBM Plex Mono'",fontSize:20,fontWeight:600,color}}>{val}</span>
+            <span style={{fontSize:10,textTransform:"uppercase",letterSpacing:"0.1em",color:"#6b6660",fontWeight:500}}>{label}</span>
+          </div>
+        ))}
+        <div style={{width:1,height:24,background:"#2a2520",flexShrink:0}}/>
+        <div style={{display:"flex",alignItems:"center",gap:8,flexShrink:0}}>
+          <div style={{width:120,height:5,background:"#2a2520"}}><div style={{height:"100%",width:pct+"%",background:"#b84c1e",transition:"width 0.4s"}}/></div>
+          <span style={{fontFamily:"monospace",fontSize:10,color:"#6b6660",letterSpacing:"0.06em"}}>{pct}%</span>
+        </div>
+      </div>
+
+      <div style={{display:"flex",minHeight:"calc(100vh - 110px)"}}>
+        {/* SIDEBAR */}
+        <div className="desktop-sidebar" style={{width:220,background:"#161310",borderRight:"1px solid #2a2520",padding:"20px 0",flexShrink:0}}>
+          {[["FILTER",[["all","All Tasks"],["pending","Pending"],["done","Completed"],["overdue","Overdue"],["high","High Priority"]]],["CATEGORY",CATEGORIES.slice(0,-1).map(c=>[`cat-${c.id}`,c.label])]].map(([sec,items])=>(
+            <div key={sec} style={{marginBottom:16}}>
+              <div style={{fontFamily:"monospace",fontSize:9,letterSpacing:"0.15em",color:"#4a4540",padding:"0 16px 8px",textTransform:"uppercase"}}>{sec}</div>
+              {items.map(([f,label])=>(
+                <button key={f} className="filter-pill" onClick={()=>setFilter(f)} style={{display:"flex",alignItems:"center",justifyContent:"space-between",width:"100%",padding:"8px 16px",background:filter===f?"#1f1b18":"none",border:"none",borderLeft:filter===f?"3px solid #b84c1e":"3px solid transparent",paddingLeft:filter===f?13:16,cursor:"pointer",color:filter===f?"#e8e4de":"#7a7068",fontSize:13,fontFamily:"'IBM Plex Sans'",fontWeight:filter===f?500:400,textAlign:"left"}}>
+                  {label}
+                  <span style={{fontFamily:"monospace",fontSize:10,color:filter===f?"#b84c1e":"#4a4540",background:"#1a1714",padding:"1px 6px"}}>{counts[f]||0}</span>
+                </button>
+              ))}
+              <div style={{height:1,background:"#2a2520",margin:"12px 16px"}}/>
+            </div>
+          ))}
+          <div style={{padding:"0 16px"}}>
+            <button onClick={clearCompleted} style={{width:"100%",fontFamily:"monospace",fontSize:9,letterSpacing:"0.1em",textTransform:"uppercase",color:"#4a4540",background:"none",border:"1px solid #2a2520",padding:"8px",cursor:"pointer"}}>Clear Completed</button>
+          </div>
+        </div>
+
+        {/* MAIN */}
+        <div style={{flex:1,padding:"20px",overflowX:"hidden"}}>
+          {/* ADD - Desktop */}
+          <div className="add-row-desktop" style={{marginBottom:20}}>
+            <div style={{display:"flex",gap:8,alignItems:"center",marginBottom:6}}>
+              <input value={newName} onChange={e=>setNewName(e.target.value)} onKeyDown={e=>e.key==="Enter"&&addTask()} placeholder="Add a new task…" style={{flex:1,background:"#1a1714",border:"1px solid #3a3530",color:"#e8e4de",padding:"9px 12px",fontSize:13.5,outline:"none"}}/>
+              <select value={newCat} onChange={e=>setNewCat(e.target.value)} style={{background:"#1a1714",border:"1px solid #3a3530",color:"#e8e4de",padding:"9px 10px",fontSize:13,outline:"none",width:155}}>
+                {CATEGORIES.map(c=><option key={c.id} value={c.id}>{c.label}</option>)}
+              </select>
+              <select value={newPri} onChange={e=>setNewPri(e.target.value)} style={{background:"#1a1714",border:"1px solid #3a3530",color:"#e8e4de",padding:"9px 10px",fontSize:13,outline:"none",width:115}}>
+                <option value="high">High</option><option value="medium">Medium</option><option value="low">Low</option>
+              </select>
+              <div style={{position:"relative"}}>
+                <input type="date" value={newDue} onChange={e=>setNewDue(e.target.value)} style={{background:newDue&&isOffDay(newDue,offDays)?"#3a1a10":"#1a1714",border:"1px solid "+(newDue&&isOffDay(newDue,offDays)?"#b84c1e":"#3a3530"),color:"#e8e4de",padding:"9px 10px",fontSize:12,fontFamily:"monospace",outline:"none",width:140}}/>
+                {newDue&&isOffDay(newDue,offDays)&&<div style={{position:"absolute",top:"100%",left:0,background:"#b84c1e",color:"white",fontSize:9,fontFamily:"monospace",padding:"2px 6px",whiteSpace:"nowrap",zIndex:10}}>⚠ OFF DAY — {DAY_FULL[new Date(newDue+"T00:00:00").getDay()]}</div>}
+              </div>
+              <button onClick={addTask} style={{background:"#b84c1e",color:"white",border:"none",padding:"9px 18px",fontFamily:"monospace",fontSize:11,letterSpacing:"0.08em",textTransform:"uppercase",cursor:"pointer",flexShrink:0}}>+ Add</button>
+            </div>
+            {/* REPEAT ROW - Desktop */}
+            <div style={{display:"flex",alignItems:"center",gap:8,padding:"8px 10px",background:"#161310",border:"1px solid #2a2520",flexWrap:"wrap"}}>
+              <span style={{fontFamily:"monospace",fontSize:9,letterSpacing:"0.12em",textTransform:"uppercase",color:"#4a4540",flexShrink:0}}>↻ Repeat:</span>
+              {[["none","No Repeat"],["working-days","Daily · Working Days"],["weekly-days","Specific Days of Week"],["monthly-date","Monthly · Fixed Date"]].map(([val,label])=>(
+                <button key={val} onClick={()=>setNewRepeat(val)} style={{fontFamily:"monospace",fontSize:10,letterSpacing:"0.05em",padding:"4px 10px",border:"1px solid "+(newRepeat===val?"#b84c1e":"#3a3530"),background:newRepeat===val?"#b84c1e":"none",color:newRepeat===val?"white":"#7a7068",cursor:"pointer",whiteSpace:"nowrap"}}>{label}</button>
+              ))}
+              {newRepeat==="weekly-days" && (
+                <div style={{display:"flex",gap:4,alignItems:"center",marginLeft:4}}>
+                  {DAYS.map((day,i)=>(
+                    <button key={i} onClick={()=>toggleRepeatDay(i)} style={{width:34,height:28,fontFamily:"monospace",fontSize:9,fontWeight:600,textTransform:"uppercase",border:"1px solid "+(newRepeatDays.includes(i)?"#b84c1e":"#3a3530"),background:newRepeatDays.includes(i)?"#3a1510":"none",color:newRepeatDays.includes(i)?"#b84c1e":"#6b6660",cursor:"pointer"}}>{day}</button>
+                  ))}
+                </div>
+              )}
+              {newRepeat==="monthly-date" && (
+                <div style={{display:"flex",alignItems:"center",gap:6,marginLeft:4}}>
+                  <span style={{fontFamily:"monospace",fontSize:10,color:"#6b6660"}}>Day</span>
+                  <input type="number" min={1} max={31} value={newRepeatDOM} onChange={e=>setNewRepeatDOM(Math.max(1,Math.min(31,+e.target.value||1)))} style={{width:54,background:"#1a1714",border:"1px solid #3a3530",color:"#e8e4de",padding:"4px 8px",fontFamily:"monospace",fontSize:12,outline:"none",textAlign:"center"}}/>
+                  <span style={{fontFamily:"monospace",fontSize:10,color:"#6b6660"}}>of every month</span>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* ADD - Mobile */}
+          <div className="add-row-mobile" style={{display:"none",flexDirection:"column",gap:8,marginBottom:16}}>
+            {!addOpen ? (
+              <button onClick={()=>setAddOpen(true)} style={{background:"#b84c1e",color:"white",border:"none",padding:"11px",fontFamily:"monospace",fontSize:11,letterSpacing:"0.1em",textTransform:"uppercase",cursor:"pointer",width:"100%"}}>+ Add New Task</button>
+            ) : (
+              <div style={{background:"#1a1714",border:"1px solid #3a3530",padding:14,display:"flex",flexDirection:"column",gap:8}}>
+                <input value={newName} onChange={e=>setNewName(e.target.value)} placeholder="Task name…" style={{background:"#0f0e0c",border:"1px solid #3a3530",color:"#e8e4de",padding:"9px 12px",fontSize:14,outline:"none"}}/>
+                <div style={{display:"flex",gap:8}}>
+                  <select value={newCat} onChange={e=>setNewCat(e.target.value)} style={{flex:1,background:"#0f0e0c",border:"1px solid #3a3530",color:"#e8e4de",padding:"9px 8px",fontSize:13,outline:"none"}}>
+                    {CATEGORIES.map(c=><option key={c.id} value={c.id}>{c.label}</option>)}
+                  </select>
+                  <select value={newPri} onChange={e=>setNewPri(e.target.value)} style={{width:110,background:"#0f0e0c",border:"1px solid #3a3530",color:"#e8e4de",padding:"9px 8px",fontSize:13,outline:"none"}}>
+                    <option value="high">High</option><option value="medium">Medium</option><option value="low">Low</option>
+                  </select>
+                </div>
+                <div>
+                  <input type="date" value={newDue} onChange={e=>setNewDue(e.target.value)} style={{width:"100%",background:newDue&&isOffDay(newDue,offDays)?"#3a1a10":"#0f0e0c",border:"1px solid "+(newDue&&isOffDay(newDue,offDays)?"#b84c1e":"#3a3530"),color:"#e8e4de",padding:"9px 10px",fontSize:13,fontFamily:"monospace",outline:"none"}}/>
+                  {newDue&&isOffDay(newDue,offDays)&&<div style={{background:"#b84c1e",color:"white",fontSize:9,fontFamily:"monospace",padding:"3px 8px"}}>⚠ OFF DAY — {DAY_FULL[new Date(newDue+"T00:00:00").getDay()]}</div>}
+                </div>
+                {/* REPEAT - Mobile */}
+                <div style={{background:"#0f0e0c",border:"1px solid #2a2520",padding:"10px"}}>
+                  <div style={{fontFamily:"monospace",fontSize:9,letterSpacing:"0.12em",textTransform:"uppercase",color:"#4a4540",marginBottom:8}}>↻ Repeat</div>
+                  <div style={{display:"flex",flexWrap:"wrap",gap:5}}>
+                    {[["none","No Repeat"],["working-days","Working Days"],["weekly-days","Specific Days"],["monthly-date","Monthly Date"]].map(([val,label])=>(
+                      <button key={val} onClick={()=>setNewRepeat(val)} style={{fontFamily:"monospace",fontSize:9,letterSpacing:"0.04em",padding:"5px 10px",border:"1px solid "+(newRepeat===val?"#b84c1e":"#3a3530"),background:newRepeat===val?"#b84c1e":"none",color:newRepeat===val?"white":"#7a7068",cursor:"pointer"}}>{label}</button>
+                    ))}
+                  </div>
+                  {newRepeat==="weekly-days" && (
+                    <div style={{display:"flex",gap:4,marginTop:8,flexWrap:"wrap"}}>
+                      {DAYS.map((day,i)=>(
+                        <button key={i} onClick={()=>toggleRepeatDay(i)} style={{width:38,height:30,fontFamily:"monospace",fontSize:9,fontWeight:600,textTransform:"uppercase",border:"1px solid "+(newRepeatDays.includes(i)?"#b84c1e":"#3a3530"),background:newRepeatDays.includes(i)?"#3a1510":"none",color:newRepeatDays.includes(i)?"#b84c1e":"#6b6660",cursor:"pointer"}}>{day}</button>
+                      ))}
+                    </div>
+                  )}
+                  {newRepeat==="monthly-date" && (
+                    <div style={{display:"flex",alignItems:"center",gap:8,marginTop:8}}>
+                      <span style={{fontFamily:"monospace",fontSize:10,color:"#6b6660"}}>Day</span>
+                      <input type="number" min={1} max={31} value={newRepeatDOM} onChange={e=>setNewRepeatDOM(Math.max(1,Math.min(31,+e.target.value||1)))} style={{width:60,background:"#1a1714",border:"1px solid #3a3530",color:"#e8e4de",padding:"6px 8px",fontFamily:"monospace",fontSize:13,outline:"none",textAlign:"center"}}/>
+                      <span style={{fontFamily:"monospace",fontSize:10,color:"#6b6660"}}>of every month</span>
+                    </div>
+                  )}
+                </div>
+                <div style={{display:"flex",gap:8}}>
+                  <button onClick={addTask} style={{flex:1,background:"#b84c1e",color:"white",border:"none",padding:"10px",fontFamily:"monospace",fontSize:11,letterSpacing:"0.08em",textTransform:"uppercase",cursor:"pointer"}}>Add</button>
+                  <button onClick={()=>setAddOpen(false)} style={{flex:1,background:"none",color:"#6b6660",border:"1px solid #3a3530",padding:"10px",fontFamily:"monospace",fontSize:11,cursor:"pointer"}}>Cancel</button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* SORT ROW */}
+          <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:12,flexWrap:"wrap",gap:8}}>
+            <span style={{fontFamily:"monospace",fontSize:10,letterSpacing:"0.12em",textTransform:"uppercase",color:"#4a4540"}}>{filterTitles[filter]} — {visible.length} task{visible.length!==1?"s":""}</span>
+            <div style={{display:"flex",gap:4}}>
+              {[["priority","Priority"],["due","Due Date"],["category","Category"]].map(([s,label])=>(
+                <button key={s} onClick={()=>setSort(s)} style={{fontFamily:"monospace",fontSize:9,letterSpacing:"0.06em",textTransform:"uppercase",padding:"5px 9px",border:"1px solid "+(sort===s?"#b84c1e":"#3a3530"),background:sort===s?"#b84c1e":"none",color:sort===s?"white":"#6b6660",cursor:"pointer"}}>{label}</button>
+              ))}
+            </div>
+          </div>
+
+          {/* TASKS */}
+          {visible.length===0 ? (
+            <div style={{textAlign:"center",padding:"60px 0",fontFamily:"monospace",fontSize:11,color:"#4a4540",letterSpacing:"0.12em",textTransform:"uppercase"}}>No tasks here</div>
+          ) : visible.map(task=>{
+            const ov=isOverdue(task), soon=isDueSoon(task), off=isOffDay(task.due,offDays), c=cat(task.cat);
+            return (
+              <div key={task.id} className="task-row" style={{background:off&&!task.done?"#1a1310":"#161310",border:"1px solid "+(off&&!task.done?"#3a2520":"#2a2520"),borderLeft:`4px solid ${task.done?"#2a2520":PRI_COLOR[task.pri]}`,marginBottom:6,display:"grid",gridTemplateColumns:"34px 1fr auto",alignItems:"center",gap:10,padding:"10px 12px",opacity:task.done?0.4:1}}>
+                <div onClick={()=>toggleDone(task.id)} style={{width:20,height:20,border:`2px solid ${task.done?"#2a6e4a":"#4a4540"}`,background:task.done?"#2a6e4a":"none",cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0,color:"white",fontSize:12,fontWeight:700}}>{task.done?"✓":""}</div>
+                <div style={{minWidth:0}}>
+                  <div style={{fontSize:14,color:"#e8e4de",marginBottom:5,textDecoration:task.done?"line-through":"none"}}>{task.name}</div>
+                  <div style={{display:"flex",gap:6,flexWrap:"wrap",alignItems:"center"}}>
+                    <span style={{fontSize:10,fontFamily:"monospace",letterSpacing:"0.05em",textTransform:"uppercase",padding:"2px 7px",background:c.bg,color:c.color,fontWeight:500}}>{c.label}</span>
+                    <span style={{fontSize:10,fontFamily:"monospace",fontWeight:600,textTransform:"uppercase",letterSpacing:"0.06em",color:PRI_COLOR[task.pri]}}>{task.pri}</span>
+                    {task.due&&<span style={{fontSize:10,fontFamily:"monospace",color:ov?"#b84c1e":soon?"#8a6200":off?"#6b4040":"#6b6660",fontWeight:ov||soon?600:400}}>
+                      {ov?"⚠ ":""}{formatDue(task.due)}{off&&!task.done&&<span style={{marginLeft:4,color:"#b84c1e",fontSize:9}}>[OFF DAY]</span>}
+                    </span>}
+                    {repeatLabel(task)&&<span style={{fontSize:9,fontFamily:"monospace",letterSpacing:"0.05em",padding:"2px 6px",background:"#1a2a1a",color:"#3a8a3a",border:"1px solid #2a4a2a"}}>{repeatLabel(task)}</span>}
+                  </div>
+                </div>
+                <button className="del-btn" onClick={()=>deleteTask(task.id)} style={{background:"none",border:"none",color:"#4a4540",fontSize:18,cursor:"pointer",padding:"2px 6px",lineHeight:1}}>×</button>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.render(<App/>, document.getElementById("root"));
+</script>
+</body>
+</html>
